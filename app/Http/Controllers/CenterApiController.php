@@ -190,7 +190,7 @@ class CenterApiController extends Controller
         }
 
         if ($method === 'POST' && $path === '/api/services') {
-            $this->admin($user);
+            $this->frontOrAdmin($user);
             $body = $this->body($request);
             $name = $this->text($body['name'] ?? null, 'Service name', 80, true);
             if (DB::table('services')->whereRaw('lower(name) = lower(?)', [$name])->exists()) {
@@ -203,7 +203,7 @@ class CenterApiController extends Controller
         }
 
         if ($method === 'POST' && $path === '/api/subcategories') {
-            $this->admin($user);
+            $this->frontOrAdmin($user);
             $body = $this->body($request);
             $name = $this->text($body['name'] ?? null, 'Subcategory', 100, true);
             $sid = $this->text($body['serviceId'] ?? null, 'Service', 100, true);
@@ -322,12 +322,15 @@ class CenterApiController extends Controller
 
     private function ticketAction(string $key, string $action, object $config, object $user): Response
     {
-        $ticket = DB::selectOne($this->selectTicket()." WHERE t.id = ? OR ('FC-' || printf('%05d', t.number)) = ?", [$key, strtoupper($key)]);
+        $ticket = $this->findTicket($key);
         if (! $ticket) {
-            throw new ApiFail('Ticket not found.', 404);
+            throw new ApiFail('Ticket not found. Scan the slip QR again, or type the ticket number like FC-00022.', 404);
         }
-        $this->assertDesk($user, $ticket);
-        if ($action === 'scan' && $ticket->status === 'Open') {
+        $warning = $this->deskWarning($user, $ticket);
+        if ($warning && $action === 'complete') {
+            throw new ApiFail($warning, 403);
+        }
+        if ($action === 'scan' && $ticket->status === 'Open' && ! $warning) {
             DB::update("UPDATE tickets SET first_scanned_at = COALESCE(first_scanned_at, ?) WHERE id = ? AND status = 'Open'", [$this->stamp(), $ticket->id]);
         }
         if ($action === 'complete') {
@@ -340,7 +343,7 @@ class CenterApiController extends Controller
             DB::update("UPDATE tickets SET status = 'Closed', completed_at = ?, completed_by = ? WHERE id = ? AND status = 'Open'", [$this->stamp(), $user->id, $ticket->id]);
         }
 
-        return $this->json(['ticket' => $this->ticketPublic(DB::selectOne($this->selectTicket().' WHERE t.id = ?', [$ticket->id]), $config)]);
+        return $this->json(['ticket' => $this->ticketPublic(DB::selectOne($this->selectTicket().' WHERE t.id = ?', [$ticket->id]), $config), 'warning' => $warning]);
     }
 
     private function selectTicket(): string
@@ -548,14 +551,34 @@ class CenterApiController extends Controller
         ];
     }
 
-    private function assertDesk(object $user, object $ticket): void
+    private function findTicket(string $key): ?object
+    {
+        $key = trim(preg_replace('/\s+/', '', $key) ?? '');
+        if (preg_match('/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/', $key, $match)) {
+            return DB::selectOne($this->selectTicket().' WHERE lower(t.id) = ?', [strtolower($match[0])]);
+        }
+        if (preg_match('/FC-?(\d{1,6})/i', $key, $match)) {
+            return DB::selectOne($this->selectTicket().' WHERE t.number = ?', [(int) $match[1]]);
+        }
+
+        return DB::selectOne($this->selectTicket().' WHERE lower(t.id) = ?', [strtolower($key)]);
+    }
+
+    private function deskWarning(object $user, object $ticket): ?string
+    {
+        if ($user->is_admin || $user->department === 'Front desk' || $user->department === $ticket->service_name) {
+            return null;
+        }
+
+        return 'This slip is for '.$ticket->service_name.'. Your desk is '.$user->department.'.';
+    }
+
+    private function frontOrAdmin(object $user): void
     {
         if ($user->is_admin || $user->department === 'Front desk') {
             return;
         }
-        if ($ticket->service_name !== $user->department) {
-            throw new ApiFail('This slip is for '.$ticket->service_name.'. Your desk is '.$user->department.'.', 403);
-        }
+        throw new ApiFail('Front desk or administrator access is required.', 403);
     }
 
     private function admin(object $user): void

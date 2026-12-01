@@ -12,3 +12,44 @@ h1{font-size:31px}.pagehead{margin-bottom:25px}.panel{box-shadow:0 2px 5px #1438
 @media(max-width:760px){.hero{padding:24px}.hero h2{font-size:24px}.topdate{display:none}.pagehead{margin-bottom:20px}h1{font-size:27px}.pagination{padding:15px;gap:10px;flex-wrap:wrap}.steps{padding:15px;gap:9px}.servicecard .serviceicon{width:50px;height:50px}.selecthint{border:0;padding-top:0}.formgrid .span2{grid-column:1}.details .span2{grid-column:span 2}.slipcanvas{padding:22px}.panelbody.formgrid{padding:20px}.errorbanner{flex-wrap:wrap}.grid2{grid-template-columns:minmax(0,1fr)}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 button.step{background:none;border:0;color:inherit;padding:0;font:inherit}@media print{body{background:white}.sidebar,.topbar,.pagehead,.footer,.steps,.notice,.printactions,.receiptaside,#toast,.formactions{display:none!important}.shell,.main,.content,.grid2{display:block!important;padding:0!important;margin:0!important}.panel{border:0;box-shadow:none}.receipt{border:0;box-shadow:none;margin:0;width:72mm;padding:4mm}.panelbody,.slipcanvas{padding:0!important;background:white!important}@page{size:80mm auto;margin:2mm}}
+.servicecards{grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:16px}
+.servicecard{min-height:168px;padding:20px 18px}
+.servicecard .serviceicon{width:48px;height:48px;margin-bottom:16px;border-radius:12px}
+.servicecard .icon{width:22px;height:22px}
+.servicecard h2{font-size:18px;margin-bottom:6px}
+.servicecard p{font-size:13px}
+.servicecard .selecthint{margin-top:14px;padding-top:12px}
+.navsection{margin:18px 14px 6px;color:#9eb0a8;font-size:11px;font-weight:750;letter-spacing:1.4px;text-transform:uppercase}
+.login{background:#fff}
+.loginart{background:#0f6b45;padding:42px 48px 36px;justify-content:space-between}
+.loginart:before,.loginart:after{content:'';position:absolute;border:1.5px solid #ffffff33;border-radius:50%;pointer-events:none}
+.loginart:before{width:520px;height:520px;right:-180px;top:-220px;border-left-color:transparent}
+.loginart:after{width:640px;height:420px;left:-220px;bottom:-180px;border-width:70px}
+.loginbrand{display:flex;align-items:center;gap:14px;color:#fff;position:relative;z-index:1;font-family:Manrope,Arial,sans-serif;font-size:28px;font-weight:700}
+.loginmark{width:48px;height:48px;display:grid;place-items:center}
+.loginmark .icon{width:40px;height:40px;stroke-width:1.4}
+.logintitle{position:relative;z-index:1}
+.logintitle h1{font-size:48px;line-height:1.05;letter-spacing:-1.2px;font-weight:750;color:#fff;max-width:460px}
+.logintitle p{margin-top:8px;font-size:34px;line-height:1.15;color:#f4fff8;font-family:Manrope,Arial,sans-serif;font-weight:650;letter-spacing:-.6px}
+.login .loginfoot{color:#e7f6ee;font-size:16px;position:relative;z-index:1}
+.loginform{align-items:stretch;padding:0;position:relative}
+.logininner{width:min(460px,88%);margin:auto;padding:48px 0 80px}
+.stafflabel{display:flex;align-items:center;justify-content:center;gap:14px;color:#0f6b45;font-size:13px;font-weight:750;letter-spacing:2px;margin-bottom:18px}
+.stafflabel i{height:1px;width:54px;background:#0f6b45;display:block}
+.logininner h1{font-size:48px;text-align:center;letter-spacing:-1.4px;margin-bottom:8px;color:#163226}
+.signinlead{text-align:center;color:#6d7c76;margin:0 0 34px;font-size:16px}
+.logininner .field{font-weight:700;color:#1d2b26;gap:8px}
+.logininner .field input{background:#eef6f1;border:1px solid #d5e6dc;border-radius:10px;min-height:52px;padding:12px 14px}
+.logininner .field input::placeholder{color:#9aada3;font-weight:500}
+.logininner .btn.full{background:#0f6b45;border-color:#0f6b45;border-radius:12px;min-height:52px;font-size:16px;margin-top:8px}
+.passwordwrap button{top:12px;color:#6e8578}
+.loginkey{position:absolute;right:48px;bottom:28px;display:flex;align-items:center;gap:8px;color:#7d9188;font-size:14px}
+.loginkey .icon{width:16px;height:16px;color:#0f6b45}
+@media(max-width:760px){.login{grid-template-columns:1fr}.loginart{min-height:280px;padding:28px}.logintitle h1{font-size:34px}.logintitle p{font-size:24px}.logininner h1{font-size:34px}.loginkey{position:static;justify-content:center;padding-bottom:24px}}
+.mobilemenu{display:flex;align-items:center;justify-content:center;width:42px;height:42px;margin-right:10px;border:1px solid #e3e9e9;border-radius:10px;background:#fff;color:#153e34}
+.shell.nav-closed{grid-template-columns:1fr}
+.shell.nav-closed .sidebar{display:none}
+.formgrid .field{color:#153226;font-weight:700}
+.formgrid .hint{display:block;margin-top:6px;color:#5c7268;font-size:13px;font-weight:550}
+.formgrid textarea{height:72px;min-height:72px}
+.formgrid .locked{background:#f3f6f4;pointer-events:none}
