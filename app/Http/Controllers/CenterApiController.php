@@ -246,7 +246,7 @@ class CenterApiController extends Controller
         $subs = DB::select('SELECT * FROM subcategories ORDER BY name');
         $rows = DB::select($this->selectTicket()." WHERE {$where} ORDER BY t.number DESC LIMIT ? OFFSET ?", [...$args, $pageSize, ($page - 1) * $pageSize]);
         $start = 't.first_scanned_at';
-        $agg = "COUNT(*) total, SUM(CASE WHEN t.gender = 'Male' THEN 1 ELSE 0 END) male, SUM(CASE WHEN t.gender = 'Female' THEN 1 ELSE 0 END) female, SUM(CASE WHEN t.age IS NOT NULL AND t.age < ? THEN 1 ELSE 0 END) children, AVG(CASE WHEN t.completed_at IS NOT NULL AND {$start} IS NOT NULL THEN (julianday(t.completed_at) - julianday({$start})) * 86400 END) response";
+        $agg = 'COUNT(*) total, SUM(CASE WHEN t.gender = \'Male\' THEN 1 ELSE 0 END) male, SUM(CASE WHEN t.gender = \'Female\' THEN 1 ELSE 0 END) female, SUM(CASE WHEN t.age IS NOT NULL AND t.age < ? THEN 1 ELSE 0 END) children, '.$this->avgResponseSecondsSql($start);
         $summary = DB::selectOne("SELECT {$agg} FROM tickets t WHERE {$where}", [$config->child_under ?? -1, ...$args]);
         $groups = DB::select("SELECT t.service_id, {$agg} FROM tickets t WHERE {$where} GROUP BY t.service_id", [$config->child_under ?? -1, ...$args]);
         if ($config->child_under === null) {
@@ -490,6 +490,23 @@ class CenterApiController extends Controller
     private function stamp(): string
     {
         return now('UTC')->format('Y-m-d\TH:i:s.v\Z');
+    }
+
+    private function mysqlIsoTextColumn(string $column): string
+    {
+        return "STR_TO_DATE(REPLACE(REPLACE({$column}, 'T', ' '), 'Z', ''), '%Y-%m-%d %H:%i:%s.%f')";
+    }
+
+    private function avgResponseSecondsSql(string $startColumn): string
+    {
+        if (DB::connection()->getDriverName() === 'mysql') {
+            $started = $this->mysqlIsoTextColumn($startColumn);
+            $completed = $this->mysqlIsoTextColumn('t.completed_at');
+
+            return "AVG(CASE WHEN t.completed_at IS NOT NULL AND {$startColumn} IS NOT NULL THEN TIMESTAMPDIFF(SECOND, {$started}, {$completed}) END) response";
+        }
+
+        return "AVG(CASE WHEN t.completed_at IS NOT NULL AND {$startColumn} IS NOT NULL THEN (julianday(t.completed_at) - julianday({$startColumn})) * 86400 END) response";
     }
 
     private function publicUser(?object $user): ?array
