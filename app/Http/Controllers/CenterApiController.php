@@ -245,7 +245,7 @@ class CenterApiController extends Controller
         $services = DB::select('SELECT * FROM services ORDER BY name');
         $subs = DB::select('SELECT * FROM subcategories ORDER BY name');
         $rows = DB::select($this->selectTicket()." WHERE {$where} ORDER BY t.number DESC LIMIT ? OFFSET ?", [...$args, $pageSize, ($page - 1) * $pageSize]);
-        $start = 't.first_scanned_at';
+        $start = 't.created_at';
         $agg = 'COUNT(*) total, SUM(CASE WHEN t.gender = \'Male\' THEN 1 ELSE 0 END) male, SUM(CASE WHEN t.gender = \'Female\' THEN 1 ELSE 0 END) female, SUM(CASE WHEN t.age IS NOT NULL AND t.age < ? THEN 1 ELSE 0 END) children, '.$this->avgResponseSecondsSql($start);
         $summary = DB::selectOne("SELECT {$agg} FROM tickets t WHERE {$where}", [$config->child_under ?? -1, ...$args]);
         $groups = DB::select("SELECT t.service_id, {$agg} FROM tickets t WHERE {$where} GROUP BY t.service_id", [$config->child_under ?? -1, ...$args]);
@@ -539,7 +539,7 @@ class CenterApiController extends Controller
 
     private function ticketPublic(object $ticket, ?object $config): array
     {
-        $start = $ticket->first_scanned_at;
+        $start = $ticket->created_at;
         $response = $ticket->completed_at && $start ? max(0, (int) round((strtotime($ticket->completed_at) - strtotime($start)))) : null;
         $created = new \DateTimeImmutable($ticket->created_at);
 
