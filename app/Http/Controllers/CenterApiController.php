@@ -137,6 +137,10 @@ class CenterApiController extends Controller
             return $this->json($this->data($request, $config, $user));
         }
 
+        if ($method === 'GET' && $path === '/api/reports') {
+            return $this->reportsResponse($request, $config);
+        }
+
         if ($method === 'POST' && $path === '/api/tickets') {
             if (! $user->is_admin && $user->department !== 'Front desk') {
                 throw new ApiFail('Front desk access is required to register a visitor.', 403);
@@ -232,6 +236,533 @@ class CenterApiController extends Controller
         }
 
         throw new ApiFail('Endpoint not found.', 404);
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 1 reports — pure calculation helpers.
+    //
+    // These are public static so they can be unit-tested without a
+    // database. They only use strtotime()/arithmetic on the UTC ISO
+    // timestamps stored on tickets; no MySQL/SQLite date functions.
+    //
+    // Time definitions (used everywhere in the reports):
+    //   waiting    = first_scanned_at - created_at   (QR generation to first scan)
+    //   processing = completed_at - first_scanned_at (first scan to completion)
+    //   total      = completed_at - created_at       (QR generation to completion)
+    // For every completed ticket that was scanned, waiting + processing
+    // equals total exactly, because both are differences of the same
+    // three timestamps. All values are whole seconds.
+    // ------------------------------------------------------------------
+
+    public static function splitTimes(?string $createdAt, ?string $firstScannedAt, ?string $completedAt): array
+    {
+        $created = $createdAt ? strtotime($createdAt) : false;
+        $scanned = $firstScannedAt ? strtotime($firstScannedAt) : false;
+        $completed = $completedAt ? strtotime($completedAt) : false;
+
+        return [
+            'waiting' => ($created !== false && $scanned !== false) ? max(0, $scanned - $created) : null,
+            'processing' => ($scanned !== false && $completed !== false) ? max(0, $completed - $scanned) : null,
+            'total' => ($created !== false && $completed !== false) ? max(0, $completed - $created) : null,
+        ];
+    }
+
+    public static function medianSeconds(array $values): ?float
+    {
+        $values = array_values(array_filter($values, fn ($v) => $v !== null));
+        $count = count($values);
+        if ($count === 0) {
+            return null;
+        }
+        sort($values, SORT_NUMERIC);
+        $mid = intdiv($count, 2);
+
+        return $count % 2 === 1 ? (float) $values[$mid] : round(($values[$mid - 1] + $values[$mid]) / 2, 1);
+    }
+
+    public static function completionRate(int $completed, int $received): ?float
+    {
+        if ($received <= 0) {
+            return null;
+        }
+
+        return round($completed / $received * 100, 1);
+    }
+
+    public static function pendingAgeDays(string $createdAt, ?int $now = null): int
+    {
+        $created = strtotime($createdAt);
+        if ($created === false) {
+            return 0;
+        }
+        $diff = ($now ?? time()) - $created;
+
+        return $diff <= 0 ? 0 : (int) floor($diff / 86400);
+    }
+
+    // Pending age bands (spec default, decision 4): same day, 1 day,
+    // 2-3 days, over 3 days. $days is whole days since creation.
+    public static function ageBand(int $days): string
+    {
+        if ($days <= 0) {
+            return 'same_day';
+        }
+        if ($days === 1) {
+            return 'one_day';
+        }
+        if ($days <= 3) {
+            return 'two_to_three_days';
+        }
+
+        return 'over_three_days';
+    }
+
+    public static function ageBandLabel(string $band): string
+    {
+        return [
+            'same_day' => 'Same day',
+            'one_day' => '1 day',
+            'two_to_three_days' => '2–3 days',
+            'over_three_days' => 'Over 3 days',
+        ][$band] ?? $band;
+    }
+
+    private static function timeStats(array $values): array
+    {
+        $values = array_values(array_filter($values, fn ($v) => $v !== null));
+
+        return [
+            'avg' => $values === [] ? null : round(array_sum($values) / count($values), 1),
+            'median' => self::medianSeconds($values),
+            'max' => $values === [] ? null : (int) max($values),
+        ];
+    }
+
+    private static function karachiDate(string $iso): string
+    {
+        return (new \DateTimeImmutable($iso))->setTimezone(new \DateTimeZone('Asia/Karachi'))->format('Y-m-d');
+    }
+
+    private static function karachiTime(string $iso): string
+    {
+        return (new \DateTimeImmutable($iso))->setTimezone(new \DateTimeZone('Asia/Karachi'))->format('H:i');
+    }
+
+    private static function ticketId(object $ticket): string
+    {
+        return 'FC-'.str_pad((string) $ticket->number, 5, '0', STR_PAD_LEFT);
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 1 reports (GET /api/reports).
+    //
+    // Reconciliation rules (acceptance tests in the spec):
+    // - Report 1 totals use the same created_at period filter and the
+    //   same service filter as data(), so for a single date the totals
+    //   row equals the existing Summary total exactly.
+    // - Report 4 age bands sum to total pending, by construction: every
+    //   open ticket falls in exactly one band.
+    // - Report 3 waiting + processing = total on every completed ticket
+    //   that was scanned (see splitTimes()).
+    // - Report 1 "pending" counts tickets received in the period that
+    //   are still Open. Report 4 / HQ "pending" counts ALL open tickets
+    //   created on or before the end of the period (the live backlog,
+    //   including tickets carried forward from before the period).
+    // Single-centre note: only configuration id 1 exists, so the HQ
+    // report has one centre row plus a roll-up row. The payload is
+    // centres[] so further centres can be added later without changing
+    // its shape. No centres table is added in this phase.
+    // SLA note: no target times exist in the system yet, so Report 3
+    // has no "% within target" column. The payload carries
+    // slaTargetSet=false and a note; add a target per service later and
+    // the column can be computed from the same splitTimes() values.
+    // ------------------------------------------------------------------
+
+    private function reportsResponse(Request $request, object $config): Response
+    {
+        $data = $this->reportsData($request, $config);
+        if ((string) $request->query('format', '') === 'csv') {
+            return $this->reportsCsv($data);
+        }
+
+        return $this->json($data);
+    }
+
+    private function reportsData(Request $request, object $config): array
+    {
+        $period = $this->period($request);
+        $day = now('Asia/Karachi')->toDateString();
+        $from = (string) $request->query('from', $day);
+        $to = (string) $request->query('to', $from);
+        $serviceId = (string) $request->query('service', '');
+        $report = strtolower((string) $request->query('report', 'all'));
+        if (! in_array($report, ['daily', 'turnaround', 'pending', 'hq', 'all'], true)) {
+            throw new ApiFail('Unknown report.');
+        }
+        $format = (string) $request->query('format', '');
+        if ($format !== '' && $format !== 'csv') {
+            throw new ApiFail('Unknown format.');
+        }
+
+        $services = DB::select('SELECT * FROM services ORDER BY name');
+        $serviceNames = [];
+        foreach ($services as $service) {
+            $serviceNames[$service->id] = $service->name;
+        }
+        $subNames = [];
+        foreach (DB::select('SELECT * FROM subcategories') as $sub) {
+            $subNames[$sub->id] = $sub->name;
+        }
+        $userDepartments = [];
+        foreach (DB::select('SELECT id, department FROM users') as $account) {
+            $userDepartments[$account->id] = $account->department;
+        }
+
+        $where = 't.created_at >= ? AND t.created_at < ?'.($serviceId !== '' ? ' AND t.service_id = ?' : '');
+        $args = [$period['start'], $period['end'], ...($serviceId !== '' ? [$serviceId] : [])];
+        $periodRows = DB::select($this->selectTicket()." WHERE {$where} ORDER BY t.created_at ASC", $args);
+        $openWhere = "t.status = 'Open' AND t.created_at < ?".($serviceId !== '' ? ' AND t.service_id = ?' : '');
+        $openArgs = [$period['end'], ...($serviceId !== '' ? [$serviceId] : [])];
+        $openRows = DB::select($this->selectTicket()." WHERE {$openWhere} ORDER BY t.created_at ASC", $openArgs);
+
+        $now = time();
+        $centreName = $config->center_name ?? 'Facilitation Center';
+        $data = [
+            'meta' => [
+                'from' => $from,
+                'to' => $to,
+                'service' => $serviceId,
+                'serviceName' => $serviceId !== '' ? ($serviceNames[$serviceId] ?? null) : null,
+                'generatedAt' => now('Asia/Karachi')->format('Y-m-d H:i'),
+                'centreName' => $centreName,
+                'report' => $report,
+                'slaTargetSet' => false,
+            ],
+        ];
+
+        if ($report === 'all' || $report === 'daily') {
+            $data['daily'] = $this->dailyReport($periodRows, $from, $to);
+        }
+        if ($report === 'all' || $report === 'turnaround') {
+            $data['turnaround'] = $this->turnaroundReport($periodRows, $serviceNames, $subNames, $userDepartments, $serviceId);
+        }
+        if ($report === 'all' || $report === 'pending') {
+            $data['pending'] = $this->pendingReport($openRows, $services, $serviceId, $now);
+        }
+        if ($report === 'all' || $report === 'hq') {
+            $data['hq'] = $this->hqReport($periodRows, $openRows, $centreName, $now);
+        }
+
+        return $data;
+    }
+
+    // Report 1 — Daily Operations: one row per date in the range.
+    // received = tickets created that date; completed = of those, now
+    // Closed; pending = of those, still Open.
+    private function dailyReport(array $rows, string $from, string $to): array
+    {
+        $byDate = [];
+        foreach ($rows as $ticket) {
+            $byDate[self::karachiDate($ticket->created_at)][] = $ticket;
+        }
+        $list = [];
+        $totReceived = 0;
+        $totCompleted = 0;
+        $totPending = 0;
+        $date = new \DateTimeImmutable($from);
+        $end = new \DateTimeImmutable($to);
+        while ($date <= $end) {
+            $key = $date->format('Y-m-d');
+            $dayRows = $byDate[$key] ?? [];
+            $received = count($dayRows);
+            $completed = 0;
+            foreach ($dayRows as $ticket) {
+                if ($ticket->status === 'Closed') {
+                    $completed++;
+                }
+            }
+            $pending = $received - $completed;
+            $list[] = [
+                'date' => $key,
+                'received' => $received,
+                'completed' => $completed,
+                'pending' => $pending,
+                'completionRate' => self::completionRate($completed, $received),
+            ];
+            $totReceived += $received;
+            $totCompleted += $completed;
+            $totPending += $pending;
+            $date = $date->modify('+1 day');
+        }
+
+        return [
+            'rows' => $list,
+            'totals' => [
+                'received' => $totReceived,
+                'completed' => $totCompleted,
+                'pending' => $totPending,
+                'completionRate' => self::completionRate($totCompleted, $totReceived),
+            ],
+        ];
+    }
+
+    // Report 3 — Turnaround Time / SLA, for completed tickets created
+    // in the period. No "% within target": no SLA targets exist yet.
+    private function turnaroundReport(array $rows, array $serviceNames, array $subNames, array $userDepartments, string $serviceId): array
+    {
+        $completed = array_values(array_filter($rows, fn ($t) => $t->status === 'Closed' && $t->completed_at !== null));
+        $byService = [];
+        $byDesk = [];
+        foreach ($serviceNames as $id => $name) {
+            if ($serviceId !== '' && $id !== $serviceId) {
+                continue;
+            }
+            $byService[$id] = ['serviceId' => $id, 'service' => $name, 'count' => 0, 'waiting' => [], 'processing' => [], 'total' => []];
+        }
+        $slowest = [];
+        foreach ($completed as $ticket) {
+            $split = self::splitTimes($ticket->created_at, $ticket->first_scanned_at, $ticket->completed_at);
+            $desk = ($ticket->completed_by !== null && isset($userDepartments[$ticket->completed_by]) && $userDepartments[$ticket->completed_by] !== null && $userDepartments[$ticket->completed_by] !== '')
+                ? $userDepartments[$ticket->completed_by]
+                : ($serviceNames[$ticket->service_id] ?? '—');
+            if (! isset($byService[$ticket->service_id])) {
+                $byService[$ticket->service_id] = ['serviceId' => $ticket->service_id, 'service' => $serviceNames[$ticket->service_id] ?? '—', 'count' => 0, 'waiting' => [], 'processing' => [], 'total' => []];
+            }
+            if (! isset($byDesk[$desk])) {
+                $byDesk[$desk] = ['desk' => $desk, 'count' => 0, 'waiting' => [], 'processing' => [], 'total' => []];
+            }
+            $byService[$ticket->service_id]['count']++;
+            $byDesk[$desk]['count']++;
+            foreach (['waiting', 'processing', 'total'] as $key) {
+                if ($split[$key] !== null) {
+                    $byService[$ticket->service_id][$key][] = $split[$key];
+                    $byDesk[$desk][$key][] = $split[$key];
+                }
+            }
+            $slowest[] = [
+                'id' => self::ticketId($ticket),
+                'name' => $ticket->name,
+                'service' => $serviceNames[$ticket->service_id] ?? '—',
+                'sub' => $ticket->subcategory_id !== null ? ($subNames[$ticket->subcategory_id] ?? '') : '',
+                'desk' => $desk,
+                'date' => self::karachiDate($ticket->created_at),
+                'waiting' => $split['waiting'],
+                'processing' => $split['processing'],
+                'total' => $split['total'],
+            ];
+        }
+        $summarise = function (array $group): array {
+            return [
+                ...array_diff_key($group, ['waiting' => 0, 'processing' => 0, 'total' => 0]),
+                'waiting' => self::timeStats($group['waiting']),
+                'processing' => self::timeStats($group['processing']),
+                'total' => self::timeStats($group['total']),
+                'withinTarget' => null,
+            ];
+        };
+        usort($slowest, fn ($a, $b) => ($b['total'] ?? 0) <=> ($a['total'] ?? 0));
+
+        return [
+            'slaTarget' => null,
+            'slaTargetSet' => false,
+            'note' => 'SLA target not set yet — set a target per service to show % within target.',
+            'byService' => array_values(array_map($summarise, $byService)),
+            'byDesk' => array_values(array_map($summarise, $byDesk)),
+            'slowest' => array_slice($slowest, 0, 20),
+        ];
+    }
+
+    // Report 4 — Pending & Aging: all open tickets created on or before
+    // the end of the period (the live backlog), oldest first. The desk
+    // for an open ticket is the service desk that must clear it.
+    private function pendingReport(array $openRows, array $services, string $serviceId, int $now): array
+    {
+        $bands = ['same_day' => 0, 'one_day' => 0, 'two_to_three_days' => 0, 'over_three_days' => 0];
+        $byService = [];
+        foreach ($services as $service) {
+            if ($serviceId !== '' && $service->id !== $serviceId) {
+                continue;
+            }
+            $byService[$service->id] = ['serviceId' => $service->id, 'service' => $service->name, 'same_day' => 0, 'one_day' => 0, 'two_to_three_days' => 0, 'over_three_days' => 0, 'total' => 0];
+        }
+        $open = [];
+        foreach ($openRows as $ticket) {
+            $ageSeconds = max(0, $now - (strtotime($ticket->created_at) ?: $now));
+            $days = self::pendingAgeDays($ticket->created_at, $now);
+            $band = self::ageBand($days);
+            $bands[$band]++;
+            if (! isset($byService[$ticket->service_id])) {
+                $byService[$ticket->service_id] = ['serviceId' => $ticket->service_id, 'service' => $ticket->service_name, 'same_day' => 0, 'one_day' => 0, 'two_to_three_days' => 0, 'over_three_days' => 0, 'total' => 0];
+            }
+            $byService[$ticket->service_id][$band]++;
+            $byService[$ticket->service_id]['total']++;
+            $open[] = [
+                'id' => self::ticketId($ticket),
+                'name' => $ticket->name,
+                'service' => $ticket->service_name,
+                'sub' => $ticket->subcategory_name ?? '',
+                'desk' => $ticket->service_name,
+                'date' => self::karachiDate($ticket->created_at),
+                'time' => self::karachiTime($ticket->created_at),
+                'ageDays' => $days,
+                'ageHours' => round($ageSeconds / 3600, 1),
+                'ageLabel' => $days >= 1 ? $days.' day'.($days === 1 ? '' : 's') : round($ageSeconds / 3600, 1).' hours',
+            ];
+        }
+        $byDesk = array_values(array_map(fn ($row) => [
+            'desk' => $row['service'],
+            'same_day' => $row['same_day'],
+            'one_day' => $row['one_day'],
+            'two_to_three_days' => $row['two_to_three_days'],
+            'over_three_days' => $row['over_three_days'],
+            'total' => $row['total'],
+        ], $byService));
+
+        return [
+            'asOf' => now('Asia/Karachi')->format('Y-m-d H:i'),
+            'bands' => [...$bands, 'total' => count($openRows)],
+            'byService' => array_values($byService),
+            'byDesk' => $byDesk,
+            'open' => $open,
+        ];
+    }
+
+    // Report 9 — Multi-Centre HQ. Single centre today: one row for the
+    // configured centre plus a roll-up row with the same figures.
+    // Pending here is the live backlog (all open tickets created on or
+    // before the end of the period), the same total as Report 4.
+    private function hqReport(array $periodRows, array $openRows, string $centreName, int $now): array
+    {
+        $received = count($periodRows);
+        $completedRows = array_values(array_filter($periodRows, fn ($t) => $t->status === 'Closed' && $t->completed_at !== null));
+        $completed = 0;
+        foreach ($periodRows as $ticket) {
+            if ($ticket->status === 'Closed') {
+                $completed++;
+            }
+        }
+        $totals = [];
+        foreach ($completedRows as $ticket) {
+            $totals[] = self::splitTimes($ticket->created_at, $ticket->first_scanned_at, $ticket->completed_at)['total'];
+        }
+        $oldest = null;
+        foreach ($openRows as $ticket) {
+            $days = self::pendingAgeDays($ticket->created_at, $now);
+            $oldest = $oldest === null ? $days : max($oldest, $days);
+        }
+        $centre = [
+            'centre' => $centreName,
+            'received' => $received,
+            'completed' => $completed,
+            'pending' => count($openRows),
+            'completionRate' => self::completionRate($completed, $received),
+            'medianTotal' => self::medianSeconds($totals),
+            'oldestPendingDays' => $oldest,
+        ];
+        $centres = [$centre];
+        usort($centres, fn ($a, $b) => $b['pending'] <=> $a['pending']);
+
+        return [
+            'singleCentreOnly' => true,
+            'note' => 'Single centre only — this centre is the whole HQ view until further centres are added.',
+            'centres' => $centres,
+            'totals' => $centre,
+        ];
+    }
+
+    // CSV export for /api/reports?format=csv. Excel-compatible (plain
+    // CSV opened by Excel). Every export carries the filters used and
+    // the generation time in its header rows, and its totals match the
+    // on-screen report because both are built from the same payload.
+    private function reportsCsv(array $data): Response
+    {
+        $meta = $data['meta'];
+        $report = $meta['report'];
+        $stream = fopen('php://temp', 'r+');
+        $row = function (array $values) use ($stream) {
+            fputcsv($stream, $values);
+        };
+        $dur = fn ($value) => $value === null ? '' : (string) $value;
+        $rate = fn ($value) => $value === null ? '' : (string) $value;
+        $row(['Facilitation Centre — Analysis reports']);
+        $row(['Centre', $meta['centreName']]);
+        $row(['Period', $meta['from'].' to '.$meta['to']]);
+        $row(['Service', $meta['serviceName'] ?? 'All services']);
+        $row(['Report', $report === 'all' ? 'All Phase 1 reports' : $report]);
+        $row(['Generated (Asia/Karachi)', $meta['generatedAt']]);
+        $row([]);
+        if (($report === 'all' || $report === 'daily') && isset($data['daily'])) {
+            $row(['Daily Operations']);
+            $row(['Date', 'Received', 'Completed', 'Pending', 'Completion rate %']);
+            foreach ($data['daily']['rows'] as $r) {
+                $row([$r['date'], $r['received'], $r['completed'], $r['pending'], $rate($r['completionRate'])]);
+            }
+            $t = $data['daily']['totals'];
+            $row(['Total', $t['received'], $t['completed'], $t['pending'], $rate($t['completionRate'])]);
+            $row([]);
+        }
+        if (($report === 'all' || $report === 'turnaround') && isset($data['turnaround'])) {
+            $turn = $data['turnaround'];
+            $row(['Turnaround / SLA']);
+            $row([$turn['note']]);
+            $row(['By service']);
+            $row(['Service', 'Completed', 'Waiting avg (s)', 'Waiting median (s)', 'Waiting max (s)', 'Processing avg (s)', 'Processing median (s)', 'Processing max (s)', 'Total avg (s)', 'Total median (s)', 'Total max (s)']);
+            foreach ($turn['byService'] as $r) {
+                $row([$r['service'], $r['count'], $dur($r['waiting']['avg']), $dur($r['waiting']['median']), $dur($r['waiting']['max']), $dur($r['processing']['avg']), $dur($r['processing']['median']), $dur($r['processing']['max']), $dur($r['total']['avg']), $dur($r['total']['median']), $dur($r['total']['max'])]);
+            }
+            $row(['By desk']);
+            $row(['Desk', 'Completed', 'Waiting avg (s)', 'Waiting median (s)', 'Waiting max (s)', 'Processing avg (s)', 'Processing median (s)', 'Processing max (s)', 'Total avg (s)', 'Total median (s)', 'Total max (s)']);
+            foreach ($turn['byDesk'] as $r) {
+                $row([$r['desk'], $r['count'], $dur($r['waiting']['avg']), $dur($r['waiting']['median']), $dur($r['waiting']['max']), $dur($r['processing']['avg']), $dur($r['processing']['median']), $dur($r['processing']['max']), $dur($r['total']['avg']), $dur($r['total']['median']), $dur($r['total']['max'])]);
+            }
+            $row(['Slowest tickets']);
+            $row(['Ticket', 'Name', 'Service', 'Desk', 'Waiting (s)', 'Processing (s)', 'Total (s)']);
+            foreach ($turn['slowest'] as $r) {
+                $row([$r['id'], $r['name'], $r['service'], $r['desk'], $dur($r['waiting']), $dur($r['processing']), $dur($r['total'])]);
+            }
+            $row([]);
+        }
+        if (($report === 'all' || $report === 'pending') && isset($data['pending'])) {
+            $pend = $data['pending'];
+            $row(['Pending & Aging']);
+            $row(['As of (Asia/Karachi)', $pend['asOf']]);
+            $row(['Age bands by service']);
+            $row(['Service', 'Same day', '1 day', '2-3 days', 'Over 3 days', 'Total']);
+            foreach ($pend['byService'] as $r) {
+                $row([$r['service'], $r['same_day'], $r['one_day'], $r['two_to_three_days'], $r['over_three_days'], $r['total']]);
+            }
+            $b = $pend['bands'];
+            $row(['Total', $b['same_day'], $b['one_day'], $b['two_to_three_days'], $b['over_three_days'], $b['total']]);
+            $row(['Open tickets — oldest first']);
+            $row(['Ticket', 'Name', 'Service', 'Subcategory', 'Desk', 'Created date', 'Created time', 'Age (days)', 'Age (hours)']);
+            foreach ($pend['open'] as $r) {
+                $row([$r['id'], $r['name'], $r['service'], $r['sub'], $r['desk'], $r['date'], $r['time'], $r['ageDays'], $r['ageHours']]);
+            }
+            $row([]);
+        }
+        if (($report === 'all' || $report === 'hq') && isset($data['hq'])) {
+            $hq = $data['hq'];
+            $row(['Multi-Centre HQ']);
+            $row([$hq['note']]);
+            $row(['Centre', 'Received', 'Completed', 'Pending', 'Completion rate %', 'Median total (s)', 'Oldest pending (days)']);
+            foreach ($hq['centres'] as $r) {
+                $row([$r['centre'], $r['received'], $r['completed'], $r['pending'], $rate($r['completionRate']), $dur($r['medianTotal']), $r['oldestPendingDays'] === null ? '' : (string) $r['oldestPendingDays']]);
+            }
+            $t = $hq['totals'];
+            $row(['Total', $t['received'], $t['completed'], $t['pending'], $rate($t['completionRate']), $dur($t['medianTotal']), $t['oldestPendingDays'] === null ? '' : (string) $t['oldestPendingDays']]);
+            $row([]);
+        }
+        rewind($stream);
+        $csv = stream_get_contents($stream);
+        fclose($stream);
+        $filename = 'facilitation-reports-'.$report.'-'.$meta['from'].'-to-'.$meta['to'].'.csv';
+
+        return response($csv === false ? '' : $csv, 200, [
+            'Content-Type' => 'text/csv; charset=utf-8',
+            'Content-Disposition' => 'attachment; filename="'.$filename.'"',
+            'Cache-Control' => 'no-store',
+            'X-Content-Type-Options' => 'nosniff',
+        ]);
     }
 
     private function data(Request $request, object $config, object $user): array
