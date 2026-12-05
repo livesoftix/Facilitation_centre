@@ -134,7 +134,15 @@ class CenterApiController extends Controller
             if (! $account && $identifier === 'softix') {
                 $account = DB::table('users')->whereRaw('lower(username) = ?', ['softix'])->whereNull('email')->where('is_super_admin', 1)->first();
             }
-            if (! $account || ! Hash::check($password, $account->password_hash)) {
+            // A stored hash in a format the hasher cannot verify (e.g. a
+            // $2b$ bcrypt hash, which Laravel 13 rejects) must fail as a
+            // wrong password, never crash the login with a 500.
+            try {
+                $passwordOk = $account && Hash::check($password, $account->password_hash);
+            } catch (\Throwable $e) {
+                $passwordOk = false;
+            }
+            if (! $account || ! $passwordOk) {
                 throw new ApiFail('Invalid email or password.', 401);
             }
             $tenant = DB::table('tenants')->where('id', $account->tenant_id)->first();
