@@ -93,13 +93,18 @@ return new class extends Migration
         // Seeded platform super-admin. Pre-activated, no OTP needed.
         // Password is stored ONLY as this bcrypt hash. It is a weak
         // default and MUST be changed immediately after first login.
+        // The hash MUST use the $2y$ prefix: Laravel 13's BcryptHasher
+        // throws "This password does not use the Bcrypt algorithm" for
+        // $2b$ hashes (PHP's password_get_info only recognises $2y$),
+        // which crashed every admin@softix.com sign-in with a 500
+        // until this was fixed (2026-12-05).
         if (! DB::table('users')->where('email', 'admin@softix.com')->exists()) {
             DB::table('users')->insert([
                 'id' => (string) Str::uuid(),
                 'tenant_id' => $tenantId,
                 'username' => 'admin@softix.com',
                 'email' => 'admin@softix.com',
-                'password_hash' => '$2b$12$OTzSuJD1U8CE0QPr5np73.MF1jSECfBkfBQ99LhbhVDDQuxEK93.e',
+                'password_hash' => '$2y$12$Fampf8HdwMJsHDU9cu5YPea/3414uutPdPyQ/MOl3JsY70rrMIhVa',
                 'is_admin' => 1,
                 'is_super_admin' => 1,
                 'is_active' => 1,
