@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
 use Symfony\Component\HttpFoundation\Response;
 
@@ -17,7 +18,7 @@ class CenterApiController extends Controller
         try {
             return $this->dispatch($request, '/api/'.ltrim((string) $path, '/'));
         } catch (ApiFail $e) {
-            return $this->json(['error' => $e->getMessage()], $e->status);
+            return $this->json(['error' => $e->getMessage(), 'code' => $e->code], $e->status);
         } catch (\Throwable $e) {
             report($e);
 
@@ -28,18 +29,24 @@ class CenterApiController extends Controller
     private function dispatch(Request $request, string $path): Response
     {
         $method = $request->method();
-        $config = DB::table('configuration')->where('id', 1)->first();
         $session = $this->session($request);
         $user = $session ? (object) [
             'id' => $session->user_id,
             'username' => $session->username,
+            'email' => $session->email,
             'is_admin' => $session->is_admin,
+            'is_super_admin' => $session->is_super_admin,
+            'is_active' => $session->is_active,
             'department' => $session->department,
+            'tenant_id' => $session->tenant_id,
+            'tenant_name' => $session->tenant_name,
         ] : null;
+        // The centre configuration belongs to the signed-in user's tenant.
+        $config = $user ? DB::table('configuration')->where('tenant_id', $user->tenant_id)->first() : null;
 
         if ($method === 'GET' && $path === '/api/status') {
             return $this->json([
-                'configured' => (bool) $config,
+                'configured' => DB::table('tenants')->exists(),
                 'user' => $this->publicUser($user),
                 'csrf' => $session->csrf ?? null,
                 'config' => $this->configPublic($config),
@@ -60,67 +67,123 @@ class CenterApiController extends Controller
         }
 
         if ($method === 'POST' && $path === '/api/setup') {
-            if ($config) {
+            if (DB::table('tenants')->exists()) {
                 throw new ApiFail('Center already configured.', 409);
             }
             $body = $this->body($request);
-            $name = $this->username($body['username'] ?? null);
+            $email = $this->email($body['email'] ?? $body['username'] ?? null);
             $center = $this->text($body['centerName'] ?? null, 'Center name', 100, true);
             $id = (string) Str::uuid();
+            $tenantId = (string) Str::uuid();
             $stamp = $this->stamp();
+            $code = $this->tenantCode($center);
             try {
-                DB::transaction(function () use ($center, $stamp, $id, $name, $body) {
+                DB::transaction(function () use ($center, $stamp, $id, $tenantId, $code, $email, $body) {
+                    DB::table('tenants')->insert([
+                        'id' => $tenantId, 'name' => $center, 'code' => $code, 'status' => 'active', 'created_at' => $stamp,
+                    ]);
                     DB::table('configuration')->insert([
-                        'id' => 1, 'center_name' => $center, 'created_at' => $stamp,
+                        'id' => 1, 'tenant_id' => $tenantId, 'center_name' => $center, 'created_at' => $stamp, 'child_under' => 12,
                     ]);
                     DB::table('users')->insert([
-                        'id' => $id, 'username' => $name,
+                        'id' => $id, 'tenant_id' => $tenantId, 'username' => $email,
                         'password_hash' => Hash::make($this->password($body['password'] ?? null)),
-                        'is_admin' => 1, 'department' => 'Administration', 'email' => null, 'created_at' => $stamp,
+                        'is_admin' => 1, 'is_super_admin' => 1, 'is_active' => 1, 'department' => 'Administration', 'email' => $email, 'created_at' => $stamp,
                     ]);
-                    DB::table('configuration')->where('id', 1)->update(['child_under' => 12]);
                     foreach (['NADRA', 'Passport', 'Police'] as $service) {
-                        DB::table('services')->insert(['id' => (string) Str::uuid(), 'name' => $service]);
+                        DB::table('services')->insert(['id' => (string) Str::uuid(), 'tenant_id' => $tenantId, 'name' => $service]);
                     }
                 });
             } catch (\Throwable $e) {
-                if (DB::table('configuration')->where('id', 1)->exists()) {
+                if (DB::table('tenants')->exists()) {
                     throw new ApiFail('Setup already complete. Please sign in.', 409);
                 }
                 throw $e;
             }
 
-            return $this->createSession((object) ['id' => $id, 'username' => $name, 'is_admin' => 1, 'department' => 'Administration']);
+            return $this->createSession((object) ['id' => $id, 'username' => $email, 'email' => $email, 'is_admin' => 1, 'is_super_admin' => 1, 'is_active' => 1, 'department' => 'Administration', 'tenant_id' => $tenantId, 'tenant_name' => $center]);
         }
 
         if ($method === 'POST' && $path === '/api/login') {
-            if (! $config) {
+            if (! DB::table('tenants')->exists()) {
                 throw new ApiFail('Complete the initial setup first.', 409);
             }
             $body = $this->body($request);
-            $name = $this->username($body['username'] ?? null);
+            $identifier = strtolower(trim((string) ($body['email'] ?? $body['username'] ?? '')));
             $password = is_string($body['password'] ?? null) ? $body['password'] : '';
-            if (strlen($password) > 128) {
-                throw new ApiFail('Invalid username or password.', 401);
+            if ($identifier === '' || strlen($identifier) > 120 || strlen($password) > 128) {
+                throw new ApiFail('Invalid email or password.', 401);
             }
-            $key = hash('sha256', self::PLATFORM.':'.$name);
+            $key = hash('sha256', self::PLATFORM.':login:'.$identifier);
             $time = (int) (microtime(true) * 1000);
             $row = DB::table('login_limits')->where('key', $key)->first();
             if (! $row || $row->reset_at < $time) {
-                DB::table('login_limits')->updateOrInsert(['key' => $key], ['attempts' => 1, 'reset_at' => $time + 900000]);
+                DB::table('login_limits')->updateOrInsert(['key' => $key], ['attempts' => 1, 'reset_at' => $time + 900000, 'tenant_id' => null]);
             } else {
                 DB::table('login_limits')->where('key', $key)->update(['attempts' => $row->attempts + 1]);
             }
             if (DB::table('login_limits')->where('key', $key)->value('attempts') > 10) {
                 throw new ApiFail('Too many attempts. Try again in 15 minutes.', 429);
             }
-            $account = DB::table('users')->where('username', $name)->first();
+            // The tenant comes from the user: look up by email, which
+            // is globally unique. Legacy exception: the one pre-existing
+            // owner account ("softix") has no email, so it may still
+            // sign in with its username. No new non-email usernames
+            // are created.
+            $account = DB::table('users')->whereRaw('lower(email) = ?', [$identifier])->first();
+            if (! $account && $identifier === 'softix') {
+                $account = DB::table('users')->whereRaw('lower(username) = ?', ['softix'])->whereNull('email')->where('is_super_admin', 1)->first();
+            }
             if (! $account || ! Hash::check($password, $account->password_hash)) {
-                throw new ApiFail('Invalid username or password.', 401);
+                throw new ApiFail('Invalid email or password.', 401);
+            }
+            $tenant = DB::table('tenants')->where('id', $account->tenant_id)->first();
+            if (! $tenant || $tenant->status !== 'active') {
+                throw new ApiFail('This company is suspended. Contact Softix.', 401);
+            }
+            if (! (int) ($account->is_active ?? 1)) {
+                throw new ApiFail('Account not activated yet. Enter the code emailed to you, or request a new one.', 401, 'not_activated');
             }
             DB::table('login_limits')->where('key', $key)->delete();
 
             return $this->createSession($account);
+        }
+
+        // Email OTP activation (public: no session yet).
+        if ($method === 'POST' && $path === '/api/activate') {
+            $body = $this->body($request);
+            $email = $this->email($body['email'] ?? null);
+            $code = preg_replace('/\D/', '', (string) ($body['code'] ?? ''));
+            $account = DB::table('users')->whereRaw('lower(email) = ?', [$email])->first();
+            if (! $account) {
+                throw new ApiFail('Invalid or expired code.', 401);
+            }
+            $tenant = DB::table('tenants')->where('id', $account->tenant_id)->first();
+            if (! $tenant || $tenant->status !== 'active') {
+                throw new ApiFail('This company is suspended. Contact Softix.', 401);
+            }
+            if ((int) ($account->is_active ?? 1)) {
+                throw new ApiFail('This account is already activated. Please sign in.', 409);
+            }
+            $this->verifyActivationCode($account, $code);
+            DB::table('users')->where('id', $account->id)->update(['is_active' => 1]);
+            DB::table('activation_codes')->where('user_id', $account->id)->delete();
+
+            return $this->createSession($account);
+        }
+
+        if ($method === 'POST' && $path === '/api/activate/resend') {
+            $body = $this->body($request);
+            $email = $this->email($body['email'] ?? null);
+            $account = DB::table('users')->whereRaw('lower(email) = ?', [$email])->first();
+            if ($account && ! (int) ($account->is_active ?? 1)) {
+                $tenant = DB::table('tenants')->where('id', $account->tenant_id)->first();
+                if ($tenant && $tenant->status === 'active') {
+                    $this->sendActivationCode($account);
+                }
+            }
+
+            return $this->json(['ok' => true]);
         }
 
         if (! $user) {
@@ -133,12 +196,98 @@ class CenterApiController extends Controller
             return $this->json(['ok' => true], 200, $this->cookie('', true));
         }
 
+        if ($method === 'GET' && $path === '/api/tenants') {
+            $this->superAdmin($user);
+            $rows = [];
+            foreach (DB::table('tenants')->orderBy('created_at')->get() as $tenant) {
+                $tenantConfig = DB::table('configuration')->where('tenant_id', $tenant->id)->first();
+                $rows[] = [
+                    'id' => $tenant->id,
+                    'name' => $tenant->name,
+                    'code' => $tenant->code,
+                    'status' => $tenant->status,
+                    'centreName' => $tenantConfig->center_name ?? $tenant->name,
+                    'users' => DB::table('users')->where('tenant_id', $tenant->id)->count(),
+                    'tickets' => DB::table('tickets')->where('tenant_id', $tenant->id)->count(),
+                    'createdAt' => $tenant->created_at,
+                ];
+            }
+
+            return $this->json(['tenants' => $rows]);
+        }
+
+        if ($method === 'POST' && $path === '/api/tenants') {
+            $this->superAdmin($user);
+            $body = $this->body($request);
+            $name = $this->text($body['name'] ?? null, 'Company name', 100, true);
+            $code = strtolower(trim((string) ($body['code'] ?? '')));
+            if (! preg_match('/^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$/', $code)) {
+                throw new ApiFail('Code must use lowercase letters, numbers and hyphens.');
+            }
+            if (DB::table('tenants')->where('code', $code)->exists()) {
+                throw new ApiFail('Company code already exists.', 409);
+            }
+            $adminEmail = $this->email($body['adminEmail'] ?? null);
+            if (DB::table('users')->whereRaw('lower(email) = ?', [$adminEmail])->exists()) {
+                throw new ApiFail('Email already registered.', 409);
+            }
+            $tenantId = (string) Str::uuid();
+            $adminId = (string) Str::uuid();
+            $stamp = $this->stamp();
+            $configId = (int) (DB::table('configuration')->max('id') ?? 0) + 1;
+            DB::transaction(function () use ($name, $code, $tenantId, $adminId, $adminEmail, $body, $stamp, $configId) {
+                DB::table('tenants')->insert([
+                    'id' => $tenantId, 'name' => $name, 'code' => $code, 'status' => 'active', 'created_at' => $stamp,
+                ]);
+                DB::table('configuration')->insert([
+                    'id' => $configId, 'tenant_id' => $tenantId, 'center_name' => $name, 'created_at' => $stamp, 'child_under' => 12,
+                ]);
+                DB::table('users')->insert([
+                    'id' => $adminId, 'tenant_id' => $tenantId, 'username' => $adminEmail, 'email' => $adminEmail,
+                    'password_hash' => Hash::make($this->password($body['adminPassword'] ?? null)),
+                    'is_admin' => 1, 'is_super_admin' => 0, 'is_active' => 0, 'department' => 'Administration', 'created_at' => $stamp,
+                ]);
+            });
+            $mailError = null;
+            try {
+                $this->sendActivationCode(DB::table('users')->where('id', $adminId)->first());
+            } catch (ApiFail $e) {
+                $mailError = $e->getMessage();
+            }
+
+            return $this->json([
+                'tenant' => ['id' => $tenantId, 'name' => $name, 'code' => $code, 'status' => 'active', 'centreName' => $name, 'users' => 1, 'tickets' => 0, 'createdAt' => $stamp],
+                'activationSent' => $mailError === null,
+                'mailError' => $mailError,
+            ], 201);
+        }
+
+        if (preg_match('#^/api/tenants/([^/]+)/status$#', $path, $tenantStatus) && $method === 'POST') {
+            $this->superAdmin($user);
+            $id = rawurldecode($tenantStatus[1]);
+            $tenant = DB::table('tenants')->where('id', $id)->first();
+            if (! $tenant) {
+                throw new ApiFail('Company not found.', 404);
+            }
+            $body = $this->body($request);
+            $status = $body['status'] ?? '';
+            if (! in_array($status, ['active', 'suspended'], true)) {
+                throw new ApiFail('Invalid status.');
+            }
+            if ($status === 'suspended' && DB::table('users')->where('tenant_id', $id)->where('is_super_admin', 1)->exists()) {
+                throw new ApiFail('The platform company cannot be suspended.', 409);
+            }
+            DB::table('tenants')->where('id', $id)->update(['status' => $status]);
+
+            return $this->json(['ok' => true]);
+        }
+
         if ($method === 'GET' && $path === '/api/data') {
             return $this->json($this->data($request, $config, $user));
         }
 
         if ($method === 'GET' && $path === '/api/reports') {
-            return $this->reportsResponse($request, $config);
+            return $this->reportsResponse($request, $config, $user);
         }
 
         if ($method === 'POST' && $path === '/api/tickets') {
@@ -156,37 +305,36 @@ class CenterApiController extends Controller
         if ($method === 'POST' && $path === '/api/users') {
             $this->admin($user);
             $body = $this->body($request);
-            $name = $this->username($body['username'] ?? null);
-            $email = strtolower((string) $this->text($body['email'] ?? null, 'Email', 120, true));
-            if (! filter_var($email, FILTER_VALIDATE_EMAIL)) {
-                throw new ApiFail('Enter a valid email.');
-            }
-            if (DB::table('users')->where('username', $name)->exists()) {
-                throw new ApiFail('Username already exists.', 409);
-            }
+            $email = $this->email($body['email'] ?? null);
             if (DB::table('users')->whereRaw('lower(email) = ?', [$email])->exists()) {
                 throw new ApiFail('Email already registered.', 409);
             }
             $id = (string) Str::uuid();
             $department = $this->text($body['department'] ?? null, 'Desk', 100, true);
             DB::table('users')->insert([
-                'id' => $id, 'username' => $name, 'email' => $email,
+                'id' => $id, 'tenant_id' => $user->tenant_id, 'username' => $email, 'email' => $email,
                 'password_hash' => Hash::make($this->password($body['password'] ?? null)),
-                'is_admin' => 0, 'department' => $department, 'created_at' => $this->stamp(),
+                'is_admin' => 0, 'is_super_admin' => 0, 'is_active' => 0, 'department' => $department, 'created_at' => $this->stamp(),
             ]);
+            $mailError = null;
+            try {
+                $this->sendActivationCode(DB::table('users')->where('id', $id)->first());
+            } catch (ApiFail $e) {
+                $mailError = $e->getMessage();
+            }
 
-            return $this->json(['user' => ['id' => $id, 'username' => $name, 'email' => $email, 'isAdmin' => false, 'department' => $department]], 201);
+            return $this->json(['user' => ['id' => $id, 'username' => $email, 'email' => $email, 'isAdmin' => false, 'isActive' => false, 'department' => $department], 'activationSent' => $mailError === null, 'mailError' => $mailError], 201);
         }
 
         if (preg_match('#^/api/users/([^/]+)/password$#', $path, $pw) && $method === 'POST') {
             $this->admin($user);
             $id = rawurldecode($pw[1]);
             $body = $this->body($request);
-            if (! DB::table('users')->where('id', $id)->exists()) {
+            if (! DB::table('users')->where('id', $id)->where('tenant_id', $user->tenant_id)->exists()) {
                 throw new ApiFail('User not found.', 404);
             }
-            DB::transaction(function () use ($id, $body) {
-                DB::table('users')->where('id', $id)->update(['password_hash' => Hash::make($this->password($body['password'] ?? null))]);
+            DB::transaction(function () use ($id, $body, $user) {
+                DB::table('users')->where('id', $id)->where('tenant_id', $user->tenant_id)->update(['password_hash' => Hash::make($this->password($body['password'] ?? null))]);
                 DB::table('sessions')->where('user_id', $id)->delete();
             });
 
@@ -197,11 +345,11 @@ class CenterApiController extends Controller
             $this->frontOrAdmin($user);
             $body = $this->body($request);
             $name = $this->text($body['name'] ?? null, 'Service name', 80, true);
-            if (DB::table('services')->whereRaw('lower(name) = lower(?)', [$name])->exists()) {
+            if (DB::table('services')->where('tenant_id', $user->tenant_id)->whereRaw('lower(name) = lower(?)', [$name])->exists()) {
                 throw new ApiFail('Service already exists.', 409);
             }
             $id = (string) Str::uuid();
-            DB::table('services')->insert(['id' => $id, 'name' => $name]);
+            DB::table('services')->insert(['id' => $id, 'tenant_id' => $user->tenant_id, 'name' => $name]);
 
             return $this->json(['id' => $id, 'name' => $name], 201);
         }
@@ -211,14 +359,14 @@ class CenterApiController extends Controller
             $body = $this->body($request);
             $name = $this->text($body['name'] ?? null, 'Subcategory', 100, true);
             $sid = $this->text($body['serviceId'] ?? null, 'Service', 100, true);
-            if (! DB::table('services')->where('id', $sid)->exists()) {
+            if (! DB::table('services')->where('id', $sid)->where('tenant_id', $user->tenant_id)->exists()) {
                 throw new ApiFail('Service not found.', 404);
             }
             if (DB::table('subcategories')->where('service_id', $sid)->whereRaw('lower(name) = lower(?)', [$name])->exists()) {
                 throw new ApiFail('Subcategory already exists.', 409);
             }
             $id = (string) Str::uuid();
-            DB::table('subcategories')->insert(['id' => $id, 'service_id' => $sid, 'name' => $name]);
+            DB::table('subcategories')->insert(['id' => $id, 'tenant_id' => $user->tenant_id, 'service_id' => $sid, 'name' => $name]);
 
             return $this->json(['id' => $id, 'name' => $name, 'serviceId' => $sid], 201);
         }
@@ -230,9 +378,9 @@ class CenterApiController extends Controller
             if ($child === null) {
                 throw new ApiFail('Child age limit is required.');
             }
-            DB::table('configuration')->where('id', 1)->update(['child_under' => $child]);
+            DB::table('configuration')->where('tenant_id', $user->tenant_id)->update(['child_under' => $child]);
 
-            return $this->json(['config' => $this->configPublic(DB::table('configuration')->where('id', 1)->first())]);
+            return $this->json(['config' => $this->configPublic(DB::table('configuration')->where('tenant_id', $user->tenant_id)->first())]);
         }
 
         throw new ApiFail('Endpoint not found.', 404);
@@ -368,19 +516,19 @@ class CenterApiController extends Controller
     //   are still Open. Report 4 / HQ "pending" counts ALL open tickets
     //   created on or before the end of the period (the live backlog,
     //   including tickets carried forward from before the period).
-    // Single-centre note: only configuration id 1 exists, so the HQ
-    // report has one centre row plus a roll-up row. The payload is
-    // centres[] so further centres can be added later without changing
-    // its shape. No centres table is added in this phase.
+    // Multi-tenant note: the HQ report rolls up only this tenant's
+    // single centre (one centre row plus a roll-up row). The payload
+    // is centres[] so further centres can be added later without
+    // changing its shape. No cross-tenant HQ reporting in this phase.
     // SLA note: no target times exist in the system yet, so Report 3
     // has no "% within target" column. The payload carries
     // slaTargetSet=false and a note; add a target per service later and
     // the column can be computed from the same splitTimes() values.
     // ------------------------------------------------------------------
 
-    private function reportsResponse(Request $request, object $config): Response
+    private function reportsResponse(Request $request, object $config, object $user): Response
     {
-        $data = $this->reportsData($request, $config);
+        $data = $this->reportsData($request, $config, $user);
         if ((string) $request->query('format', '') === 'csv') {
             return $this->reportsCsv($data);
         }
@@ -388,7 +536,7 @@ class CenterApiController extends Controller
         return $this->json($data);
     }
 
-    private function reportsData(Request $request, object $config): array
+    private function reportsData(Request $request, object $config, object $user): array
     {
         $period = $this->period($request);
         $day = now('Asia/Karachi')->toDateString();
@@ -404,29 +552,32 @@ class CenterApiController extends Controller
             throw new ApiFail('Unknown format.');
         }
 
-        $services = DB::select('SELECT * FROM services ORDER BY name');
+        $services = DB::select('SELECT * FROM services WHERE tenant_id = ? ORDER BY name', [$user->tenant_id]);
         $serviceNames = [];
         foreach ($services as $service) {
             $serviceNames[$service->id] = $service->name;
         }
+        if ($serviceId !== '' && ! isset($serviceNames[$serviceId])) {
+            throw new ApiFail('Service not found.', 404);
+        }
         $subNames = [];
-        foreach (DB::select('SELECT * FROM subcategories') as $sub) {
+        foreach (DB::select('SELECT * FROM subcategories WHERE tenant_id = ?', [$user->tenant_id]) as $sub) {
             $subNames[$sub->id] = $sub->name;
         }
         $userDepartments = [];
-        foreach (DB::select('SELECT id, department FROM users') as $account) {
+        foreach (DB::select('SELECT id, department FROM users WHERE tenant_id = ?', [$user->tenant_id]) as $account) {
             $userDepartments[$account->id] = $account->department;
         }
 
-        $where = 't.created_at >= ? AND t.created_at < ?'.($serviceId !== '' ? ' AND t.service_id = ?' : '');
-        $args = [$period['start'], $period['end'], ...($serviceId !== '' ? [$serviceId] : [])];
+        $where = 't.tenant_id = ? AND t.created_at >= ? AND t.created_at < ?'.($serviceId !== '' ? ' AND t.service_id = ?' : '');
+        $args = [$user->tenant_id, $period['start'], $period['end'], ...($serviceId !== '' ? [$serviceId] : [])];
         $periodRows = DB::select($this->selectTicket()." WHERE {$where} ORDER BY t.created_at ASC", $args);
-        $openWhere = "t.status = 'Open' AND t.created_at < ?".($serviceId !== '' ? ' AND t.service_id = ?' : '');
-        $openArgs = [$period['end'], ...($serviceId !== '' ? [$serviceId] : [])];
+        $openWhere = "t.tenant_id = ? AND t.status = 'Open' AND t.created_at < ?".($serviceId !== '' ? ' AND t.service_id = ?' : '');
+        $openArgs = [$user->tenant_id, $period['end'], ...($serviceId !== '' ? [$serviceId] : [])];
         $openRows = DB::select($this->selectTicket()." WHERE {$openWhere} ORDER BY t.created_at ASC", $openArgs);
 
         $now = time();
-        $centreName = $config->center_name ?? 'Facilitation Center';
+        $centreName = $config->center_name ?? 'Citizen Desk';
         $data = [
             'meta' => [
                 'from' => $from,
@@ -664,7 +815,7 @@ class CenterApiController extends Controller
 
         return [
             'singleCentreOnly' => true,
-            'note' => 'Single centre only — this centre is the whole HQ view until further centres are added.',
+            'note' => 'Single centre only — this company’s centre is the whole HQ view.',
             'centres' => $centres,
             'totals' => $centre,
         ];
@@ -684,7 +835,7 @@ class CenterApiController extends Controller
         };
         $dur = fn ($value) => $value === null ? '' : (string) $value;
         $rate = fn ($value) => $value === null ? '' : (string) $value;
-        $row(['Facilitation Centre — Analysis reports']);
+        $row(['Citizen Desk — Analysis reports']);
         $row(['Centre', $meta['centreName']]);
         $row(['Period', $meta['from'].' to '.$meta['to']]);
         $row(['Service', $meta['serviceName'] ?? 'All services']);
@@ -771,10 +922,10 @@ class CenterApiController extends Controller
         $service = (string) $request->query('service', '');
         $page = $this->integer($request->query('page', 1), 'page', 1, 100000) ?? 1;
         $pageSize = 50;
-        $where = 't.created_at >= ? AND t.created_at < ?'.($service !== '' ? ' AND t.service_id = ?' : '');
-        $args = [$period['start'], $period['end'], ...($service !== '' ? [$service] : [])];
-        $services = DB::select('SELECT * FROM services ORDER BY name');
-        $subs = DB::select('SELECT * FROM subcategories ORDER BY name');
+        $where = 't.tenant_id = ? AND t.created_at >= ? AND t.created_at < ?'.($service !== '' ? ' AND t.service_id = ?' : '');
+        $args = [$user->tenant_id, $period['start'], $period['end'], ...($service !== '' ? [$service] : [])];
+        $services = DB::select('SELECT * FROM services WHERE tenant_id = ? ORDER BY name', [$user->tenant_id]);
+        $subs = DB::select('SELECT * FROM subcategories WHERE tenant_id = ? ORDER BY name', [$user->tenant_id]);
         $rows = DB::select($this->selectTicket()." WHERE {$where} ORDER BY t.number DESC LIMIT ? OFFSET ?", [...$args, $pageSize, ($page - 1) * $pageSize]);
         $start = 't.created_at';
         $agg = 'COUNT(*) total, SUM(CASE WHEN t.gender = \'Male\' THEN 1 ELSE 0 END) male, SUM(CASE WHEN t.gender = \'Female\' THEN 1 ELSE 0 END) female, SUM(CASE WHEN t.age IS NOT NULL AND t.age < ? THEN 1 ELSE 0 END) children, '.$this->avgResponseSecondsSql($start);
@@ -804,7 +955,7 @@ class CenterApiController extends Controller
             'page' => $page,
             'pageSize' => $pageSize,
             'total' => $summary->total,
-            'users' => $user->is_admin ? array_map(fn ($row) => $this->publicUser($row), DB::select('SELECT id, username, email, is_admin, department FROM users ORDER BY username')) : [],
+            'users' => $user->is_admin ? array_map(fn ($row) => $this->publicUser($row), DB::select('SELECT id, username, email, is_admin, is_super_admin, is_active, department, tenant_id FROM users WHERE tenant_id = ? ORDER BY username', [$user->tenant_id])) : [],
         ];
     }
 
@@ -824,7 +975,7 @@ class CenterApiController extends Controller
         $sid = $this->text($body['serviceId'] ?? null, 'Service', 100, true);
         $sub = $this->text($body['subcategoryId'] ?? null, 'Subcategory', 100);
         $key = $this->text($body['requestKey'] ?? null, 'Request reference', 100, true);
-        if (! DB::table('services')->where('id', $sid)->exists()) {
+        if (! DB::table('services')->where('id', $sid)->where('tenant_id', $user->tenant_id)->exists()) {
             throw new ApiFail('Select an available service.');
         }
         if (DB::table('subcategories')->where('service_id', $sid)->count() && ! $sub) {
@@ -833,7 +984,7 @@ class CenterApiController extends Controller
         if ($sub && ! DB::table('subcategories')->where('id', $sub)->where('service_id', $sid)->exists()) {
             throw new ApiFail('Invalid subcategory.');
         }
-        $old = DB::selectOne($this->selectTicket().' WHERE t.request_key = ?', [$key]);
+        $old = DB::selectOne($this->selectTicket().' WHERE t.request_key = ? AND t.tenant_id = ?', [$key, $user->tenant_id]);
         if ($old) {
             if ($old->created_by !== $user->id) {
                 throw new ApiFail('Request reference already used.', 409);
@@ -843,17 +994,17 @@ class CenterApiController extends Controller
         }
         $id = (string) Str::uuid();
         DB::table('tickets')->insert([
-            'id' => $id, 'request_key' => $key, 'name' => $name, 'cnic' => $cnic, 'mobile' => $mobile, 'father' => $father,
+            'id' => $id, 'tenant_id' => $user->tenant_id, 'request_key' => $key, 'name' => $name, 'cnic' => $cnic, 'mobile' => $mobile, 'father' => $father,
             'gender' => $gender, 'age' => $age, 'description' => $description, 'service_id' => $sid,
             'subcategory_id' => $sub, 'created_at' => $this->stamp(), 'created_by' => $user->id,
         ]);
 
-        return $this->json(['ticket' => $this->ticketPublic(DB::selectOne($this->selectTicket().' WHERE t.id = ?', [$id]), $config)], 201);
+        return $this->json(['ticket' => $this->ticketPublic(DB::selectOne($this->selectTicket().' WHERE t.id = ? AND t.tenant_id = ?', [$id, $user->tenant_id]), $config)], 201);
     }
 
     private function ticketAction(string $key, string $action, object $config, object $user): Response
     {
-        $ticket = $this->findTicket($key);
+        $ticket = $this->findTicket($key, $user->tenant_id);
         if (! $ticket) {
             throw new ApiFail('Ticket not found. Scan the slip QR again, or type the ticket number like FC-00022.', 404);
         }
@@ -862,7 +1013,7 @@ class CenterApiController extends Controller
             throw new ApiFail($warning, 403);
         }
         if ($action === 'scan' && $ticket->status === 'Open' && ! $warning) {
-            DB::update("UPDATE tickets SET first_scanned_at = COALESCE(first_scanned_at, ?) WHERE id = ? AND status = 'Open'", [$this->stamp(), $ticket->id]);
+            DB::update("UPDATE tickets SET first_scanned_at = COALESCE(first_scanned_at, ?) WHERE id = ? AND tenant_id = ? AND status = 'Open'", [$this->stamp(), $ticket->id, $user->tenant_id]);
         }
         if ($action === 'complete') {
             if ($ticket->status === 'Closed') {
@@ -871,15 +1022,15 @@ class CenterApiController extends Controller
             if (! $ticket->first_scanned_at) {
                 throw new ApiFail('Scan the ticket before completing it.', 409);
             }
-            DB::update("UPDATE tickets SET status = 'Closed', completed_at = ?, completed_by = ? WHERE id = ? AND status = 'Open'", [$this->stamp(), $user->id, $ticket->id]);
+            DB::update("UPDATE tickets SET status = 'Closed', completed_at = ?, completed_by = ? WHERE id = ? AND tenant_id = ? AND status = 'Open'", [$this->stamp(), $user->id, $ticket->id, $user->tenant_id]);
         }
 
-        return $this->json(['ticket' => $this->ticketPublic(DB::selectOne($this->selectTicket().' WHERE t.id = ?', [$ticket->id]), $config), 'warning' => $warning]);
+        return $this->json(['ticket' => $this->ticketPublic(DB::selectOne($this->selectTicket().' WHERE t.id = ? AND t.tenant_id = ?', [$ticket->id, $user->tenant_id]), $config), 'warning' => $warning]);
     }
 
     private function selectTicket(): string
     {
-        return 'SELECT t.*, s.name service_name, c.name subcategory_name FROM tickets t JOIN services s ON s.id = t.service_id LEFT JOIN subcategories c ON c.id = t.subcategory_id';
+        return 'SELECT t.*, s.name service_name, c.name subcategory_name FROM tickets t JOIN services s ON s.id = t.service_id AND s.tenant_id = t.tenant_id LEFT JOIN subcategories c ON c.id = t.subcategory_id AND c.tenant_id = t.tenant_id';
     }
 
     private function session(Request $request): ?object
@@ -894,8 +1045,8 @@ class CenterApiController extends Controller
         DB::table('sessions')->where('expires_at', '<', (int) (microtime(true) * 1000))->delete();
 
         return DB::selectOne(
-            'SELECT s.*, u.username, u.email, u.is_admin, u.department FROM sessions s JOIN users u ON u.id = s.user_id WHERE token_hash = ? AND platform_id = ? AND expires_at > ?',
-            [hash('sha256', $raw), self::PLATFORM, (int) (microtime(true) * 1000)]
+            'SELECT s.*, u.username, u.email, u.is_admin, u.is_super_admin, u.is_active, u.department, t.name AS tenant_name FROM sessions s JOIN users u ON u.id = s.user_id JOIN tenants t ON t.id = s.tenant_id WHERE token_hash = ? AND platform_id = ? AND expires_at > ? AND t.status = ? AND u.tenant_id = s.tenant_id',
+            [hash('sha256', $raw), self::PLATFORM, (int) (microtime(true) * 1000), 'active']
         );
     }
 
@@ -907,6 +1058,7 @@ class CenterApiController extends Controller
         DB::table('sessions')->insert([
             'token_hash' => hash('sha256', $raw),
             'user_id' => $user->id,
+            'tenant_id' => $user->tenant_id,
             'platform_id' => self::PLATFORM,
             'csrf' => $csrf,
             'expires_at' => (int) (microtime(true) * 1000) + 28800000,
@@ -915,7 +1067,7 @@ class CenterApiController extends Controller
         return $this->json([
             'user' => $this->publicUser($user),
             'csrf' => $csrf,
-            'config' => $this->configPublic(DB::table('configuration')->where('id', 1)->first()),
+            'config' => $this->configPublic(DB::table('configuration')->where('tenant_id', $user->tenant_id)->first()),
         ], 200, $this->cookie($raw));
     }
 
@@ -1051,7 +1203,11 @@ class CenterApiController extends Controller
             'username' => $user->username,
             'email' => $user->email ?? null,
             'isAdmin' => (bool) $user->is_admin,
+            'isSuperAdmin' => (bool) ($user->is_super_admin ?? 0),
+            'isActive' => (bool) ($user->is_active ?? 1),
             'department' => $user->department,
+            'tenantId' => $user->tenant_id ?? null,
+            'tenantName' => $user->tenant_name ?? null,
         ];
     }
 
@@ -1065,6 +1221,7 @@ class CenterApiController extends Controller
             'centerName' => $config->center_name,
             'responseBasis' => $config->response_basis,
             'childUnder' => $config->child_under,
+            'tenantId' => $config->tenant_id ?? null,
         ];
     }
 
@@ -1099,17 +1256,17 @@ class CenterApiController extends Controller
         ];
     }
 
-    private function findTicket(string $key): ?object
+    private function findTicket(string $key, string $tenantId): ?object
     {
         $key = trim(preg_replace('/\s+/', '', $key) ?? '');
         if (preg_match('/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/', $key, $match)) {
-            return DB::selectOne($this->selectTicket().' WHERE lower(t.id) = ?', [strtolower($match[0])]);
+            return DB::selectOne($this->selectTicket().' WHERE lower(t.id) = ? AND t.tenant_id = ?', [strtolower($match[0]), $tenantId]);
         }
         if (preg_match('/FC-?(\d{1,6})/i', $key, $match)) {
-            return DB::selectOne($this->selectTicket().' WHERE t.number = ?', [(int) $match[1]]);
+            return DB::selectOne($this->selectTicket().' WHERE t.number = ? AND t.tenant_id = ?', [(int) $match[1], $tenantId]);
         }
 
-        return DB::selectOne($this->selectTicket().' WHERE lower(t.id) = ?', [strtolower($key)]);
+        return DB::selectOne($this->selectTicket().' WHERE lower(t.id) = ? AND t.tenant_id = ?', [strtolower($key), $tenantId]);
     }
 
     private function deskWarning(object $user, object $ticket): ?string
@@ -1123,7 +1280,7 @@ class CenterApiController extends Controller
 
     private function frontOrAdmin(object $user): void
     {
-        if ($user->is_admin || $user->department === 'Front desk') {
+        if ($user->is_admin || $user->is_super_admin || $user->department === 'Front desk') {
             return;
         }
         throw new ApiFail('Front desk or administrator access is required.', 403);
@@ -1131,9 +1288,99 @@ class CenterApiController extends Controller
 
     private function admin(object $user): void
     {
-        if (! $user->is_admin) {
+        if (! $user->is_admin && ! $user->is_super_admin) {
             throw new ApiFail('Administrator access required.', 403);
         }
+    }
+
+    private function superAdmin(object $user): void
+    {
+        if (! $user->is_super_admin) {
+            throw new ApiFail('Platform super-admin access required.', 403);
+        }
+    }
+
+    private function email(mixed $value): string
+    {
+        $value = strtolower((string) $this->text($value, 'Email', 120, true));
+        if (! filter_var($value, FILTER_VALIDATE_EMAIL)) {
+            throw new ApiFail('Enter a valid email.');
+        }
+
+        return $value;
+    }
+
+    private function tenantCode(string $name): string
+    {
+        $code = strtolower(trim((string) preg_replace('/[^a-z0-9]+/i', '-', $name), '-'));
+        $base = substr($code === '' ? 'centre' : $code, 0, 40);
+        $code = $base;
+        $n = 2;
+        while (DB::table('tenants')->where('code', $code)->exists()) {
+            $code = $base.'-'.$n++;
+        }
+
+        return $code;
+    }
+
+    // Email OTP activation: 6-digit code, hashed in storage, single
+    // use, 15-minute expiry, max 5 wrong attempts, resend at most
+    // once a minute. Mail uses Laravel's mailer — the live .env must
+    // have MAIL_MAILER, MAIL_HOST, MAIL_PORT, MAIL_USERNAME,
+    // MAIL_PASSWORD, MAIL_ENCRYPTION, MAIL_FROM_ADDRESS (and
+    // MAIL_FROM_NAME) set, or no activation email can be sent.
+    private function sendActivationCode(object $account): void
+    {
+        $now = (int) (microtime(true) * 1000);
+        $last = DB::table('activation_codes')->where('user_id', $account->id)->orderBy('created_at', 'desc')->first();
+        if ($last && $last->used_at === null && $last->expires_at > $now) {
+            $createdMs = (int) (strtotime($last->created_at) * 1000);
+            if ($now - $createdMs < 60000) {
+                throw new ApiFail('A code was just sent. Wait a minute before requesting another.', 429);
+            }
+        }
+        $code = (string) random_int(100000, 999999);
+        DB::table('activation_codes')->where('user_id', $account->id)->whereNull('used_at')->update(['used_at' => $now]);
+        DB::table('activation_codes')->insert([
+            'id' => (string) Str::uuid(),
+            'user_id' => $account->id,
+            'code_hash' => Hash::make($code),
+            'expires_at' => $now + 900000,
+            'attempts' => 0,
+            'used_at' => null,
+            'created_at' => $this->stamp(),
+        ]);
+        try {
+            Mail::raw("Your Citizen Desk activation code is: {$code}
+
+It expires in 15 minutes and can be used once. If you did not expect this email, ignore it.", function ($message) use ($account) {
+                $message->to($account->email)->subject('Your Citizen Desk activation code');
+            });
+        } catch (\Throwable $e) {
+            report($e);
+            throw new ApiFail('The activation email could not be sent. Check the mail settings on the server and try resending the code.', 500);
+        }
+    }
+
+    private function verifyActivationCode(object $account, string $code): void
+    {
+        if (strlen($code) !== 6) {
+            throw new ApiFail('Invalid or expired code.', 401);
+        }
+        $now = (int) (microtime(true) * 1000);
+        $row = DB::table('activation_codes')->where('user_id', $account->id)->whereNull('used_at')->orderBy('created_at', 'desc')->first();
+        if (! $row || $row->expires_at < $now) {
+            throw new ApiFail('Invalid or expired code.', 401);
+        }
+        if ((int) $row->attempts >= 5) {
+            DB::table('activation_codes')->where('id', $row->id)->update(['used_at' => $now]);
+            throw new ApiFail('Too many wrong attempts. Request a new code.', 401);
+        }
+        if (! Hash::check($code, $row->code_hash)) {
+            DB::table('activation_codes')->where('id', $row->id)->increment('attempts');
+            throw new ApiFail('Invalid or expired code.', 401);
+        }
+        DB::table('activation_codes')->where('id', $row->id)->update(['used_at' => $now]);
     }
 
     private function json(mixed $body, int $status = 200, array $headers = []): Response
@@ -1148,7 +1395,7 @@ class CenterApiController extends Controller
 
 class ApiFail extends \RuntimeException
 {
-    public function __construct(string $message, public int $status = 400)
+    public function __construct(string $message, public int $status = 400, public ?string $code = null)
     {
         parent::__construct($message);
     }
