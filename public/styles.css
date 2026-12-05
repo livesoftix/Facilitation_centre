@@ -53,3 +53,12 @@ button.step{background:none;border:0;color:inherit;padding:0;font:inherit}@media
 .formgrid .hint{display:block;margin-top:6px;color:#5c7268;font-size:13px;font-weight:550}
 .formgrid textarea{height:72px;min-height:72px}
 .formgrid .locked{background:#f3f6f4;pointer-events:none}
+
+/* Sidebar scroll fix (2026-12-05): the menu grew past the viewport — Analysis reports now has 5 sub-items plus Administration — and the fixed sidebar had no scroll, so the lower links ran off the bottom of the page with no way to reach them. The nav area now scrolls inside the sidebar while the brand stays on top and the footer stays pinned at the bottom. */
+.sidebar{height:100vh;height:100dvh;overflow:hidden}
+.sidebar nav{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#3d5a52 transparent;padding-bottom:8px}
+.sidebar nav::-webkit-scrollbar{width:6px}
+.sidebar nav::-webkit-scrollbar-thumb{background:#3d5a52;border-radius:3px}
+.sidebar nav::-webkit-scrollbar-track{background:transparent}
+.brand{flex-shrink:0}
+.sidebarfoot{flex-shrink:0}
