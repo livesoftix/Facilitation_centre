@@ -18,7 +18,7 @@ class CenterApiController extends Controller
         try {
             return $this->dispatch($request, '/api/'.ltrim((string) $path, '/'));
         } catch (ApiFail $e) {
-            return $this->json(['error' => $e->getMessage(), 'code' => $e->code], $e->status);
+            return $this->json(['error' => $e->getMessage(), 'code' => $e->errorCode], $e->status);
         } catch (\Throwable $e) {
             report($e);
 
@@ -1395,7 +1395,7 @@ It expires in 15 minutes and can be used once. If you did not expect this email,
 
 class ApiFail extends \RuntimeException
 {
-    public function __construct(string $message, public int $status = 400, public ?string $code = null)
+    public function __construct(string $message, public int $status = 400, public ?string $errorCode = null)
     {
         parent::__construct($message);
     }
