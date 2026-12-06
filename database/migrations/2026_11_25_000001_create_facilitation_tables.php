@@ -25,14 +25,19 @@ return new class extends Migration
         if (! Schema::hasTable('services')) {
             Schema::create('services', function (Blueprint $table) {
                 $table->string('id')->primary();
-                $table->text('name')->unique();
+                // string, not text: MySQL rejects TEXT/BLOB columns in
+                // unique keys (error 1170). The app was developed
+                // against SQLite, which allows it.
+                $table->string('name')->unique();
             });
         }
 
         if (! Schema::hasTable('users')) {
             Schema::create('users', function (Blueprint $table) {
                 $table->string('id')->primary();
-                $table->text('username')->unique();
+                // string, not text: MySQL rejects TEXT columns in unique
+                // keys (error 1170); see services.name above.
+                $table->string('username')->unique();
                 $table->text('password_hash');
                 $table->integer('is_admin')->default(0);
                 $table->text('department')->nullable();
@@ -44,7 +49,9 @@ return new class extends Migration
             Schema::create('subcategories', function (Blueprint $table) {
                 $table->string('id')->primary();
                 $table->string('service_id');
-                $table->text('name');
+                // string, not text: name is part of the composite unique
+                // key, and MySQL rejects TEXT columns in keys (error 1170).
+                $table->string('name');
                 $table->unique(['service_id', 'name'], 'subcategory_name');
                 $table->foreign('service_id')->references('id')->on('services');
             });
@@ -65,8 +72,11 @@ return new class extends Migration
         if (! Schema::hasTable('tickets')) {
             Schema::create('tickets', function (Blueprint $table) {
                 $table->increments('number');
-                $table->text('id')->unique();
-                $table->text('request_key')->unique();
+                // string, not text: both columns are unique keys and
+                // created_at below is indexed; MySQL rejects TEXT columns
+                // in keys (error 1170).
+                $table->string('id')->unique();
+                $table->string('request_key')->unique();
                 $table->text('name');
                 $table->text('mobile')->nullable();
                 $table->text('father')->nullable();
@@ -76,7 +86,7 @@ return new class extends Migration
                 $table->string('service_id');
                 $table->string('subcategory_id')->nullable();
                 $table->text('status')->default('Open');
-                $table->text('created_at');
+                $table->string('created_at');
                 $table->text('first_scanned_at')->nullable();
                 $table->text('completed_at')->nullable();
                 $table->string('created_by');
