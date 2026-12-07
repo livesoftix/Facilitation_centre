@@ -56,7 +56,7 @@ return new class extends Migration
                 $table->string('user_id');
                 $table->text('platform_id');
                 $table->text('csrf');
-                $table->integer('expires_at');
+                $table->bigInteger('expires_at');
                 $table->index('user_id', 'sessions_user');
                 $table->foreign('user_id')->references('id')->on('users');
             });
@@ -94,7 +94,7 @@ return new class extends Migration
             Schema::create('login_limits', function (Blueprint $table) {
                 $table->string('key')->primary();
                 $table->integer('attempts')->default(0);
-                $table->integer('reset_at');
+                $table->bigInteger('reset_at');
             });
         }
     }

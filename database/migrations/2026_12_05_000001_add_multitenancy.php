@@ -43,9 +43,9 @@ return new class extends Migration
             $table->string('id')->primary();
             $table->string('user_id');
             $table->text('code_hash');
-            $table->integer('expires_at');
+            $table->bigInteger('expires_at');
             $table->integer('attempts')->default(0);
-            $table->integer('used_at')->nullable();
+            $table->bigInteger('used_at')->nullable();
             $table->text('created_at');
             $table->index('user_id');
             $table->foreign('user_id')->references('id')->on('users');
