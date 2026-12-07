@@ -194,6 +194,61 @@ class CenterApiController extends Controller
             return $this->json(['ok' => true]);
         }
 
+        // Forgot password (public: no session yet). The response is
+        // always the same, so the endpoint never reveals whether an
+        // email is registered. A code is only emailed for an active
+        // account on an active tenant: inactive accounts must
+        // activate first, and suspended companies cannot reset.
+        if ($method === 'POST' && $path === '/api/password/forgot') {
+            $body = $this->body($request);
+            $email = $this->email($body['email'] ?? null);
+            $account = DB::table('users')->whereRaw('lower(email) = ?', [$email])->first();
+            if ($account && (int) ($account->is_active ?? 1)) {
+                $tenant = DB::table('tenants')->where('id', $account->tenant_id)->first();
+                if ($tenant && $tenant->status === 'active') {
+                    try {
+                        $this->sendActivationCode($account, 'reset');
+                    } catch (ApiFail $e) {
+                        // Already logged by sendActivationCode. Keep
+                        // the generic response so nothing leaks about
+                        // the account or the mail setup; the code from
+                        // any earlier send is still valid.
+                    }
+                }
+            }
+
+            return $this->json(['ok' => true, 'message' => 'If an account exists for this email, a reset code was sent to it.']);
+        }
+
+        // Reset password with the emailed code (public: no session
+        // yet). Reuses the activation-code rules: latest unused
+        // code, 15-minute expiry, max 5 wrong attempts, single use.
+        if ($method === 'POST' && $path === '/api/password/reset') {
+            $body = $this->body($request);
+            $email = $this->email($body['email'] ?? null);
+            $code = preg_replace('/\D/', '', (string) ($body['code'] ?? ''));
+            $newPassword = $this->password($body['password'] ?? null);
+            $account = DB::table('users')->whereRaw('lower(email) = ?', [$email])->first();
+            if (! $account) {
+                throw new ApiFail('Invalid or expired code.', 401);
+            }
+            $tenant = DB::table('tenants')->where('id', $account->tenant_id)->first();
+            if (! $tenant || $tenant->status !== 'active') {
+                throw new ApiFail('This company is suspended. Contact Softix.', 401);
+            }
+            if (! (int) ($account->is_active ?? 1)) {
+                throw new ApiFail('This account is not activated yet. Activate it first.', 409);
+            }
+            $this->verifyActivationCode($account, $code);
+            DB::table('users')->where('id', $account->id)->update(['password_hash' => Hash::make($newPassword)]);
+            DB::table('activation_codes')->where('user_id', $account->id)->delete();
+            // A reset also clears any login lockout, so the user can
+            // sign in with the new password right away.
+            DB::table('login_limits')->where('key', hash('sha256', self::PLATFORM.':login:'.strtolower($email)))->delete();
+
+            return $this->json(['ok' => true, 'message' => 'Password changed. Please sign in.']);
+        }
+
         if (! $user) {
             throw new ApiFail('Please sign in.', 401);
         }
@@ -1331,13 +1386,15 @@ class CenterApiController extends Controller
         return $code;
     }
 
-    // Email OTP activation: 6-digit code, hashed in storage, single
+    // Email OTP codes: 6-digit code, hashed in storage, single
     // use, 15-minute expiry, max 5 wrong attempts, resend at most
     // once a minute. Mail uses Laravel's mailer — the live .env must
     // have MAIL_MAILER, MAIL_HOST, MAIL_PORT, MAIL_USERNAME,
     // MAIL_PASSWORD, MAIL_ENCRYPTION, MAIL_FROM_ADDRESS (and
-    // MAIL_FROM_NAME) set, or no activation email can be sent.
-    private function sendActivationCode(object $account): void
+    // MAIL_FROM_NAME) set, or no email can be sent. $kind is
+    // 'activation' for new users or 'reset' for a forgotten
+    // password; only the email wording changes.
+    private function sendActivationCode(object $account, string $kind = 'activation'): void
     {
         $now = (int) (microtime(true) * 1000);
         $last = DB::table('activation_codes')->where('user_id', $account->id)->orderBy('created_at', 'desc')->first();
@@ -1358,15 +1415,18 @@ class CenterApiController extends Controller
             'used_at' => null,
             'created_at' => $this->stamp(),
         ]);
+        $isReset = $kind === 'reset';
+        $subject = $isReset ? 'Your Citizen Desk password reset code' : 'Your Citizen Desk activation code';
+        $body = $isReset
+            ? "Your Citizen Desk password reset code is: {$code}\n\nIt expires in 15 minutes and can be used once. If you did not request a password reset, ignore this email."
+            : "Your Citizen Desk activation code is: {$code}\n\nIt expires in 15 minutes and can be used once. If you did not expect this email, ignore it.";
         try {
-            Mail::raw("Your Citizen Desk activation code is: {$code}
-
-It expires in 15 minutes and can be used once. If you did not expect this email, ignore it.", function ($message) use ($account) {
-                $message->to($account->email)->subject('Your Citizen Desk activation code');
+            Mail::raw($body, function ($message) use ($account, $subject) {
+                $message->to($account->email)->subject($subject);
             });
         } catch (\Throwable $e) {
             report($e);
-            throw new ApiFail('The activation email could not be sent. Check the mail settings on the server and try resending the code.', 500);
+            throw new ApiFail($isReset ? 'The reset email could not be sent. Check the mail settings on the server and try again.' : 'The activation email could not be sent. Check the mail settings on the server and try resending the code.', 500);
         }
     }
 
