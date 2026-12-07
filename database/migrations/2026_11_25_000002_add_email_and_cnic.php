@@ -12,7 +12,9 @@ return new class extends Migration
         // so these columns may already exist.
         if (! Schema::hasColumn('users', 'email')) {
             Schema::table('users', function (Blueprint $table) {
-                $table->text('email')->nullable()->unique();
+                // string, not text: MySQL rejects TEXT columns in unique
+                // keys (error 1170).
+                $table->string('email')->nullable()->unique();
             });
         }
         if (! Schema::hasColumn('tickets', 'cnic')) {
